@@ -23,6 +23,10 @@ on:
         description: Most to spend answering questions about postings (leave empty for the daily cap)
         type: string
         default: ""
+      d1-max-changes:
+        description: Most postings to load into D1 in one run (leave empty for 15000)
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -241,9 +245,136 @@ jobs:
             if [ -n "$name" ]; then gh release delete-asset "$TAG" "$name" --yes; fi
           done < out/prune.txt
 
+  # Serves what the run just committed: the posting text the ask route reads goes to D1, then the
+  # site is rebuilt around the new index and deployed. Without this job the crawl kept running but
+  # the deployed site kept the index of whenever someone last deployed it by hand.
+  deploy:
+    name: Deploy the site
+    needs: [crawl, commit]
+    # Only a complete, committed run is served. After a partial crawl the site keeps yesterday's
+    # postings, and its own notice says how old they are once that passes 36 hours.
+    if: >-
+      ${{ !cancelled() && !inputs.dry-run
+      && needs.crawl.result == 'success' && needs.commit.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      STORE: ${{ github.workspace }}/../store.sqlite
+      INDEX: ${{ github.workspace }}/../search-index
+      # Run with npx rather than as a dependency, as docs/DEPLOYMENT.md does, pinned so a new
+      # release cannot change a deploy nobody is watching.
+      WRANGLER: wrangler@4.172.1
+      DATABASE: quarry-criteria
+      BASE_URL: https://quarry-criteria.quarry-site.workers.dev
+      # D1 Free allows 100,000 rows written a day, and each changed posting costs about four
+      # (the row and its primary-key entry, removed and written). A few hundred postings change on
+      # a normal day; this stops a delta that would use up the day's writes, which would leave
+      # the ask route unable to record answers or spend until 00:00 UTC.
+      MAX_CHANGES: ${{ inputs.d1-max-changes || '15000' }}
+    steps:
+      - name: Check whether the site can be deployed
+        id: ready
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "${CLOUDFLARE_API_TOKEN:-}" ] && [ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is not set, so today's postings were crawled but not deployed. The site says how old its postings are once they pass 36 hours."
+          fi
+
+      - name: Check out repository
+        if: ${{ steps.ready.outputs.ready == 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        if: ${{ steps.ready.outputs.ready == 'true' }}
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        if: ${{ steps.ready.outputs.ready == 'true' }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      # Not --prod: the site build needs esbuild, and the Worker bundle needs its workspace
+      # packages. The Cloudflare token is given only to the wrangler steps below, never to this.
+      - name: Install dependencies
+        if: ${{ steps.ready.outputs.ready == 'true' }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Download the search index
+        if: ${{ steps.ready.outputs.ready == 'true' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: search-index
+          path: ${{ env.INDEX }}
+
+      # The snapshot the commit job just uploaded, so D1 and the index come from the same run.
+      - name: Restore the store
+        if: ${{ steps.ready.outputs.ready == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUARRY_STORE_KEY: ${{ secrets.QUARRY_STORE_KEY }}
+        run: pnpm pipeline store pull --store "$STORE"
+
+      - name: Read which postings D1 holds
+        if: ${{ steps.ready.outputs.ready == 'true' }}
+        working-directory: apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: >
+          npx --yes "$WRANGLER" d1 execute "$DATABASE" --remote --json
+          --command "SELECT id, content_hash FROM criterion_postings"
+          > "$RUNNER_TEMP/d1-current.json"
+
+      - name: Write the posting text that changed
+        if: ${{ steps.ready.outputs.ready == 'true' }}
+        run: |
+          if ! pnpm pipeline export-criterion-data --store "$STORE" \
+            --current "$RUNNER_TEMP/d1-current.json" --max-changes "$MAX_CHANGES" \
+            --out "$RUNNER_TEMP/d1-delta.sql"; then
+            echo "::error::The posting text for D1 could not be written, or changed by more than $MAX_CHANGES postings, which could use up the day's D1 writes. Find out why so much changed, then catch up with a manual run that sets d1-max-changes, just after 00:00 UTC."
+            exit 1
+          fi
+
+      # Before the site, so every posting the new index lists already has its text in D1.
+      - name: Load the changes into D1
+        if: ${{ steps.ready.outputs.ready == 'true' }}
+        working-directory: apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -s "$RUNNER_TEMP/d1-delta.sql" ]; then
+            npx --yes "$WRANGLER" d1 execute "$DATABASE" --remote --file "$RUNNER_TEMP/d1-delta.sql"
+          else
+            echo "D1 already holds every posting the store serves."
+          fi
+
+      - name: Build the site
+        if: ${{ steps.ready.outputs.ready == 'true' }}
+        run: node apps/site/scripts/build.ts --index "$INDEX" --base-url "$BASE_URL"
+
+      - name: Deploy the Worker and the site
+        if: ${{ steps.ready.outputs.ready == 'true' }}
+        working-directory: apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes "$WRANGLER" deploy
+
   report:
     name: Report
-    needs: [crawl, commit]
+    needs: [crawl, commit, deploy]
     # A dry run commits nothing, so it neither raises nor clears alerts.
     if: ${{ !cancelled() && !inputs.dry-run }}
     runs-on: ubuntu-latest
