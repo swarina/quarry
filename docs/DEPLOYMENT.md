@@ -70,9 +70,10 @@ npx wrangler d1 execute quarry-criteria --remote --file=schema.sql
 npx wrangler d1 execute quarry-criteria --remote --file=../../data/criterion-postings.sql
 ```
 
-Re-run the export and the second load whenever you want the deployed path to see newer postings;
-it is independent of the daily pipeline, which keeps the authoritative store. The answer cache and
-the daily budget are written at runtime and need no loading.
+That full load is for the first time only. After it, the daily pipeline keeps D1 and the site
+current (see "Keeping it current" below), loading only the postings that changed, because
+reloading the whole table each day would write more rows than D1 Free allows in a day. The answer
+cache and the daily budget are written at runtime and need no loading.
 
 ## 3. Build the site, set the secrets, and deploy
 
@@ -99,6 +100,30 @@ On a first deploy you do not know that URL yet. Either read your `workers.dev` s
 Cloudflare dashboard and build with it, or deploy once, note the URL it prints, then rebuild the
 site with `--base-url` and deploy again. A value that is not an `http` or `https` origin fails the
 build rather than shipping a canonical link that points nowhere.
+
+## Keeping it current
+
+The `Pipeline` workflow deploys after each complete daily run: it reads which postings D1 holds,
+loads only the new, changed and removed ones, rebuilds the site around that run's index, and runs
+`wrangler deploy`. A partial crawl deploys nothing, and the site's notice says how old its postings
+are once that passes 36 hours. It needs two repository secrets:
+
+- `CLOUDFLARE_ACCOUNT_ID`: your account id, from the Workers overview in the Cloudflare dashboard.
+- `CLOUDFLARE_API_TOKEN`: an API token with **Workers Scripts: Edit** and **D1: Edit** on that
+  account (the "Edit Cloudflare Workers" template plus D1: Edit covers it).
+
+```sh
+gh secret set CLOUDFLARE_ACCOUNT_ID -R swarina/quarry
+gh secret set CLOUDFLARE_API_TOKEN -R swarina/quarry
+```
+
+Until both are set, the deploy job warns and does nothing. It also stops, writing nothing, when
+more than 15,000 postings changed since D1 was last loaded, since a daily load that large would
+use up D1 Free's 100,000 rows written a day and leave the ask route unable to record answers
+until 00:00 UTC. To catch up after that, start the workflow by hand just after 00:00 UTC with
+`d1-max-changes` set higher. Up to about 24,000 changes fit in one day's writes; more than that
+needs to be spread over several days with a lower value. Do not reload the full dump onto a
+populated table: deleting and re-inserting every posting is itself more than a day's writes.
 
 ## Trying it locally first
 
